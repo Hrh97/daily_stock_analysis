@@ -123,7 +123,7 @@ def build_local_chip_distribution_from_frame(
         return None
     required = {"date", "high", "low", "close", "turn"}
     if not required.issubset(df.columns):
-        logger.debug("本地推演缺少列 %s: %s", stock_code, sorted(required - set(df.columns)))
+        logger.debug("Local simulation missing columns %s: %s", stock_code, sorted(required - set(df.columns)))
         return None
 
     d = df.copy()
@@ -146,7 +146,7 @@ def build_local_chip_distribution_from_frame(
         try:
             results[label] = chip_distribution(window, decay=LOCAL_CHIP_DECAY)
         except Exception as exc:
-            logger.debug("本地推演窗口 %s 失败 %s: %s", label, stock_code, exc)
+            logger.debug("Local simulation window %s failed %s: %s", label, stock_code, exc)
 
     base = results.get(LOCAL_CHIP_BASE_WINDOW)
     if base is None or len(results) < 2:
@@ -156,7 +156,8 @@ def build_local_chip_distribution_from_frame(
     spread = max(profits) - min(profits)
     if spread > LOCAL_CHIP_MAX_PROFIT_SPREAD:
         logger.info(
-            "[筹码分布] %s 本地推演跨窗口不稳定（获利盘极差 %.1f%%），跳过",
+            "[chip distribution] %s local simulation unstable across windows "
+            "(profit ratio spread %.1f%%), skipping",
             stock_code,
             spread * 100,
         )

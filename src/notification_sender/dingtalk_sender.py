@@ -63,12 +63,12 @@ class DingtalkSender:
             response.raise_for_status()
             result = response.json()
             if result.get("errcode") == 0:
-                logger.info("钉钉卡片发送成功")
+                logger.info("DingTalk card sent successfully")
                 return True
-            logger.error(f"钉钉卡片发送失败 (DingTalk API error): {result}")
+            logger.error(f"DingTalk card send failed (DingTalk API error): {result}")
             return False
         except Exception as e:
-            logger.error(f"发送钉钉卡片异常 (Failed to send DingTalk actionCard): {e}")
+            logger.error(f"Failed to send DingTalk actionCard: {e}")
             return False
 
     def _send_markdown_text(
@@ -95,12 +95,12 @@ class DingtalkSender:
             response.raise_for_status()
             result = response.json()
             if result.get("errcode") == 0:
-                logger.info("钉钉 Markdown 消息发送成功")
+                logger.info("DingTalk markdown message sent successfully")
                 return True
-            logger.error(f"钉钉 Markdown 消息发送失败 (DingTalk API error): {result}")
+            logger.error(f"DingTalk markdown send failed (DingTalk API error): {result}")
             return False
         except Exception as e:
-            logger.error(f"发送钉钉 Markdown 消息异常 (Failed to send DingTalk markdown): {e}")
+            logger.error(f"Failed to send DingTalk markdown message: {e}")
             return False
 
     def _send_markdown_report(
@@ -159,7 +159,7 @@ class DingtalkSender:
                             if index < len(cards) - 1:
                                 time.sleep(0.5)
                             continue
-                        logger.warning("钉钉 actionCard 发送失败，后续分段回退为 Markdown")
+                        logger.warning("DingTalk actionCard send failed, falling back to markdown chunks")
                         use_card = False
                     if not self._send_markdown_text(
                         url,
