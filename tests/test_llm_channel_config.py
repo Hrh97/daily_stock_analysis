@@ -8,9 +8,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.config import (
     ANSPIRE_LLM_BASE_URL_DEFAULT,
@@ -488,7 +485,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         self.assertEqual(config.openai_api_keys, [])
         self.assertEqual(config.llm_channels, [])
         self.assertEqual(config.llm_models_source, "legacy_env")
-        self.assertEqual(config.litellm_model, "gemini/gemini-3.6-flash")
+        self.assertEqual(config.litellm_model, "gemini/gemini-4-hydrogen")
         self.assertTrue(config.llm_model_list)
         self.assertEqual(
             [issue["code"] for issue in config.llm_channel_config_issues],
@@ -517,7 +514,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         self.assertEqual(config.openai_api_keys, [])
         self.assertEqual(config.llm_channels, [])
         self.assertEqual(config.llm_models_source, "legacy_env")
-        self.assertEqual(config.litellm_model, "gemini/gemini-3.6-flash")
+        self.assertEqual(config.litellm_model, "gemini/gemini-4-hydrogen")
         self.assertTrue(config.llm_model_list)
         self.assertEqual(
             [issue["code"] for issue in config.llm_channel_config_issues],
@@ -1120,7 +1117,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         self.assertFalse(config.llm_blocks_legacy_fallback)
         self.assertEqual(config.llm_channel_config_issues, [])
         self.assertEqual(config.llm_models_source, "legacy_env")
-        self.assertEqual(config.litellm_model, "openai/gpt-6.1-sol")
+        self.assertEqual(config.litellm_model, "openai/gpt-6.2-sol")
         self.assertTrue(config.llm_model_list)
 
     @patch("src.config.setup_env")
@@ -1351,11 +1348,12 @@ class LLMChannelConfigTestCase(unittest.TestCase):
                 self.assertEqual(spec.endpoint_url, f"{base_url}/chat/completions")
                 self.assertEqual(spec.auth_header_name, "Authorization")
 
-        # Cloud IAM fallback channels (Azure with official/APIM base URL; Bedrock/SageMaker with blank base URL)
-        # must never be wrapped into openai/... or dropped as missing_base_url.
+        # Cloud channels (Azure with official/APIM base URL -> native Azure; Bedrock/SageMaker
+        # with blank base URL -> gateway-required diagnostic) must never be wrapped into openai/...
+        # or dropped as missing_base_url.
         from src.llm.native_resolve import Unsupported
 
-        for cloud_case, env, expected_model in (
+        for cloud_case, env, expected_model, expected_kind in (
             (
                 "azure_official_host",
                 {
@@ -1365,6 +1363,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
                     "LLM_PRIMARY_MODELS": "azure/gpt-4o",
                 },
                 "azure/gpt-4o",
+                "native_azure",
             ),
             (
                 "azure_corporate_apim",
@@ -1376,6 +1375,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
                     "LLM_PRIMARY_MODELS": "azure/gpt-4o",
                 },
                 "azure/gpt-4o",
+                "native_azure",
             ),
             (
                 "bedrock_blank_base_url",
@@ -1385,6 +1385,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
                     "LLM_PRIMARY_MODELS": "bedrock/anthropic.claude-3-5-sonnet",
                 },
                 "bedrock/anthropic.claude-3-5-sonnet",
+                "gateway_required",
             ),
             (
                 "sagemaker_blank_base_url",
@@ -1394,6 +1395,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
                     "LLM_PRIMARY_MODELS": "sagemaker/my-endpoint",
                 },
                 "sagemaker/my-endpoint",
+                "gateway_required",
             ),
         ):
             with self.subTest(cloud_iam_channel=cloud_case):
@@ -1402,8 +1404,15 @@ class LLMChannelConfigTestCase(unittest.TestCase):
                 self.assertEqual(len(cfg.llm_model_list), 1, cloud_case)
                 self.assertEqual(cfg.llm_model_list[0]["litellm_params"]["model"], expected_model)
                 res = resolve_deployment(cfg.llm_model_list[0])
-                self.assertIsInstance(res, Unsupported)
-                self.assertEqual(res.reason, "fallback_only_provider")
+                if expected_kind == "native_azure":
+                    self.assertIsInstance(res, DeploymentSpec)
+                    self.assertEqual(res.provider, "azure")
+                    self.assertEqual(res.protocol, "openai_chat")
+                    self.assertEqual(res.auth_header_name, "api-key")
+                    self.assertIn("/openai/deployments/gpt-4o/chat/completions", res.endpoint_url)
+                else:
+                    self.assertIsInstance(res, Unsupported)
+                    self.assertEqual(res.reason, "unsupported_provider_requires_gateway")
 
         # Explicit protocol or native /messages path still wins over blank-PROTOCOL legacy fallback.
         self.assertEqual(
@@ -1563,7 +1572,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             config = Config._load_from_env()
 
-        self.assertEqual(config.litellm_model, "gemini/gemini-3.6-flash")
+        self.assertEqual(config.litellm_model, "gemini/gemini-4-hydrogen")
         self.assertAlmostEqual(config.llm_temperature, 0.15)
 
     @patch("src.config.setup_env")

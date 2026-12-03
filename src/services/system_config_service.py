@@ -33,7 +33,7 @@ from src.config import (
     find_incompatible_llm_channel_models,
     find_llm_channel_surface_conflicts,
     get_explicit_llm_channel_model_provider,
-    get_litellm_model_providers,
+    get_recognized_llm_model_providers,
     get_configured_llm_models,
     is_supported_llm_channel_api_surface_value,
     normalize_agent_litellm_model,
@@ -44,6 +44,7 @@ from src.config import (
     parse_env_bool,
     parse_env_int,
     resolve_news_window_days,
+    resolve_llm_channel_azure_auth_provider,
     resolve_llm_channel_base_url,
     resolve_llm_channel_models,
     resolve_llm_channel_api_keys,
@@ -87,7 +88,13 @@ from src.llm.backend_registry import (
 )
 from src.llm.generation_params import apply_litellm_generation_params
 from src.llm.local_cli_backend import resolve_local_cli_preset
-from src.llm.native_types import is_benign_header_value, is_waf_or_html_block
+from src.llm.native_types import (
+    NativeAPIError,
+    NativeTimeoutError,
+    has_header_case_insensitive,
+    is_benign_header_value,
+    is_waf_or_html_block,
+)
 from src.llm.response_content import strip_leading_think_wrapper
 from src.llm.transport import dispatch_completion, reset_transport_cache
 from src.notification_contracts import (
@@ -289,6 +296,7 @@ class SystemConfigService:
         "LLM_HERMES_API_KEYS",
         "LLM_HERMES_EXTRA_HEADERS",
         "LLM_USAGE_HMAC_SECRET",
+        "IBKR_FLEX_TOKEN",
     }
     _NOTIFICATION_TEST_CHANNELS: Tuple[str, ...] = (
         "wechat",
@@ -602,7 +610,7 @@ class SystemConfigService:
             # also needs to know whether a process-injected YAML path is the
             # active LiteLLM source before hiding the generic runtime fields.
             "llm_yaml_active": self._uses_litellm_yaml(config_map),
-            "llm_model_providers": sorted(get_litellm_model_providers()),
+            "llm_model_providers": sorted(get_recognized_llm_model_providers()),
             "updated_at": updated_at,
         }
 
@@ -1457,8 +1465,30 @@ class SystemConfigService:
                 redaction_values=redaction_values,
             )
 
+        azure_provider = (
+            resolve_llm_channel_azure_auth_provider(resolved_protocol, base_url, models=existing_models)
+            if not selected_api_key else None
+        )
+        azure_token = ""
         try:
             started_at = time.perf_counter()
+            request_timeout = max(5.0, float(timeout_seconds))
+            request_options: Dict[str, Any] = {}
+            if azure_provider and not any(
+                has_header_case_insensitive(request_headers, name) for name in ("authorization", "api-key")
+            ):
+                from src.llm.azure_auth import apply_azure_default_credential
+
+                apply_azure_default_credential(
+                    request_headers, url=models_url, provider=azure_provider, timeout=request_timeout,
+                )
+                azure_token = request_headers["Authorization"].removeprefix("Bearer ")
+                redaction_values.update(self._build_redaction_values(azure_token))
+                request_timeout -= time.perf_counter() - started_at
+                if request_timeout <= 0:
+                    raise NativeTimeoutError("Azure model discovery timed out", provider=azure_provider)
+                # Keep requests from replacing the Entra header with netrc credentials.
+                request_options["auth"] = lambda request: request
             if is_reserved_hermes_name(channel_name):
                 session = requests.Session()
                 session.trust_env = False
@@ -1466,7 +1496,7 @@ class SystemConfigService:
                     response = session.get(
                         models_url,
                         headers=request_headers,
-                        timeout=max(5.0, float(timeout_seconds)),
+                        timeout=request_timeout,
                         allow_redirects=False,
                     )
                 finally:
@@ -1475,11 +1505,12 @@ class SystemConfigService:
                 response = requests.get(
                     models_url,
                     headers=request_headers,
-                    timeout=max(5.0, float(timeout_seconds)),
+                    timeout=request_timeout,
                     allow_redirects=False,
+                    **request_options,
                 )
             latency_ms = int((time.perf_counter() - started_at) * 1000)
-        except requests.RequestException as exc:
+        except (requests.RequestException, NativeAPIError) as exc:
             logger.warning(
                 "LLM channel model discovery failed for %s: %s",
                 channel_name,
@@ -1575,10 +1606,14 @@ class SystemConfigService:
                 redaction_values=redaction_values,
             )
 
-        models = [
-            route_discovered_llm_model(model_id, base_url)
-            for model_id in self._extract_discovered_llm_models(payload)
-        ]
+        model_ids = self._extract_discovered_llm_models(payload)
+        if azure_provider:
+            models = [
+                f"{azure_provider}/{model_id}" for model_id in model_ids
+                if not azure_token or azure_token not in model_id
+            ]
+        else:
+            models = [route_discovered_llm_model(model_id, base_url) for model_id in model_ids]
         if not models:
             return self._build_llm_channel_result(
                 success=False,
@@ -1784,6 +1819,50 @@ class SystemConfigService:
                     ),
                     redaction_values=redaction_values,
                 )
+        # P1-4: Detect gateway-required AWS routes (bedrock/*, sagemaker/*) BEFORE generic
+        # missing_api_key validation so keyless IAM channel tests surface gateway_required.
+        from src.llm.native_resolve import GATEWAY_REQUIRED_PROVIDERS
+
+        gateway_provider = ""
+        norm_proto_for_gw = (protocol or "").strip().lower()
+        if norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS:
+            gateway_provider = norm_proto_for_gw
+        else:
+            for raw_m in raw_models:
+                if "/" in str(raw_m or ""):
+                    m_pref = str(raw_m).split("/", 1)[0].strip().lower()
+                    if m_pref in GATEWAY_REQUIRED_PROVIDERS:
+                        gateway_provider = m_pref
+                        break
+        if gateway_provider and (norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS or not base_url.strip()):
+            gw_msg = (
+                f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway "
+                "(no built-in AWS IAM SigV4). Configure an OpenAI-compatible endpoint/relay via LLM_CHANNELS=custom."
+            )
+            return self._build_llm_channel_result(
+                success=False,
+                message="LLM channel configuration is invalid",
+                error=gw_msg,
+                stage=generation_stage,
+                error_code="invalid_config",
+                retryable=False,
+                details={
+                    "reason": "unsupported_provider_requires_gateway",
+                    "hint_code": "gateway_required",
+                    "provider": gateway_provider,
+                },
+                resolved_protocol=gateway_provider,
+                resolved_model=raw_models[0] if raw_models else None,
+                latency_ms=None,
+                capability_results=self._build_skipped_capability_results(
+                    requested_capabilities,
+                    "base_test_failed",
+                    "Skipped because the base channel test did not pass",
+                    redaction_values=redaction_values,
+                ),
+                redaction_values=redaction_values,
+            )
+
         validation_issues = self._validate_llm_channel_definition(
             channel_name=channel_name,
             protocol_value=protocol,
@@ -1855,6 +1934,10 @@ class SystemConfigService:
             "_dsa_disable_env_expansion": True,
             "_dsa_no_redirects": True,
         }
+        if effective_protocol in {"azure", "azure_ai"}:
+            # The resolver rechecks the operator's configured origin; other ambient env
+            # credentials and expansion remain disabled for submitted channel probes.
+            call_kwargs["_dsa_allow_azure_default_credential"] = True
         if effective_protocol and not is_reserved_hermes_name(channel_name):
             call_kwargs["dsa_channel_protocol"] = effective_protocol
         if effective_api_surface:
@@ -1952,7 +2035,6 @@ class SystemConfigService:
             capability_results: Dict[str, Any] = {}
             if requested_capabilities and is_reserved_hermes_name(channel_name):
                 capability_results = self._run_hermes_capability_checks(
-                    litellm_module=None,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -1964,7 +2046,6 @@ class SystemConfigService:
                 )
             elif requested_capabilities:
                 capability_results = self._run_llm_capability_checks(
-                    litellm_module=None,
                     resolved_model=wire_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2059,7 +2140,6 @@ class SystemConfigService:
     def _run_hermes_capability_checks(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2102,7 +2182,7 @@ class SystemConfigService:
                     )
                     call_kwargs.pop("api_key", None)
                     call_kwargs.pop("api_base", None)
-                    response = dispatch_completion(compat_proxy=litellm_module, **call_kwargs)
+                    response = dispatch_completion(**call_kwargs)
                     content, parse_error_code, parse_error, parse_reason = cls._extract_llm_completion_content(response)
                 latency_ms = int((time.perf_counter() - started_at) * 1000)
                 if parse_error_code:
@@ -2159,7 +2239,6 @@ class SystemConfigService:
     def _run_llm_capability_checks(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2173,7 +2252,6 @@ class SystemConfigService:
         for capability in capability_checks:
             if capability == "json":
                 results[capability] = cls._run_json_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2184,7 +2262,6 @@ class SystemConfigService:
                 )
             elif capability == "tools":
                 results[capability] = cls._run_tools_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2195,7 +2272,6 @@ class SystemConfigService:
                 )
             elif capability == "stream":
                 results[capability] = cls._run_stream_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2206,7 +2282,6 @@ class SystemConfigService:
                 )
             elif capability == "vision":
                 results[capability] = cls._run_vision_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2221,7 +2296,6 @@ class SystemConfigService:
     def _run_json_capability_check(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2233,7 +2307,6 @@ class SystemConfigService:
         try:
             started_at = time.perf_counter()
             response = dispatch_completion(
-                compat_proxy=litellm_module,
                 **cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -2312,7 +2385,6 @@ class SystemConfigService:
     def _run_tools_capability_check(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2338,7 +2410,6 @@ class SystemConfigService:
         try:
             started_at = time.perf_counter()
             response = dispatch_completion(
-                compat_proxy=litellm_module,
                 **cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -2348,7 +2419,14 @@ class SystemConfigService:
                     max_tokens=64,
                     extra={
                         "tools": tools,
-                        "tool_choice": {"type": "function", "function": {"name": "dsa_probe_echo"}},
+                        "tool_choice": (
+                            "required"
+                            if (
+                                str(resolved_model or "").strip().lower().startswith(("cohere/", "cohere_chat/"))
+                                or "cohere." in str(base_url or "").strip().lower()
+                            )
+                            else {"type": "function", "function": {"name": "dsa_probe_echo"}}
+                        ),
                     },
                     api_surface=api_surface,
                     extra_headers=extra_headers,
@@ -2388,7 +2466,6 @@ class SystemConfigService:
     def _run_stream_capability_check(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2401,7 +2478,6 @@ class SystemConfigService:
         started_at = time.perf_counter()
         try:
             stream = dispatch_completion(
-                compat_proxy=litellm_module,
                 **cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -2462,7 +2538,6 @@ class SystemConfigService:
     def _run_vision_capability_check(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2474,7 +2549,6 @@ class SystemConfigService:
         try:
             started_at = time.perf_counter()
             response = dispatch_completion(
-                compat_proxy=litellm_module,
                 **cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -3340,21 +3414,11 @@ class SystemConfigService:
                     "key": key,
                     "code": "env_only_key",
                     "message": (
-                        "LLM_TRANSPORT_MODE is environment-only and cannot be edited via the "
-                        "structured settings API; configure it in .env or environment variables."
+                        "LLM_TRANSPORT_MODE is deprecated and ignored (native HTTPX transport "
+                        "is always used) and cannot be edited via the structured settings API."
                     ),
                     "severity": "error",
-                    "expected": "environment-only setting",
-                    "actual": value,
-                }]
-            normalized_mode = value.strip().lower()
-            if normalized_mode and normalized_mode not in {"auto", "litellm", "native"}:
-                return [{
-                    "key": key,
-                    "code": "invalid_value",
-                    "message": "LLM_TRANSPORT_MODE must be one of auto, litellm, or native",
-                    "severity": "error",
-                    "expected": "auto | litellm | native",
+                    "expected": "deprecated setting",
                     "actual": value,
                 }]
             return issues
@@ -4099,6 +4163,10 @@ class SystemConfigService:
             "VISION_MODEL",
             "OPENAI_BASE_URL",
             "OLLAMA_API_BASE",
+            "AZURE_USE_DEFAULT_CREDENTIAL",
+            "AZURE_API_BASE",
+            "AZURE_OPENAI_ENDPOINT",
+            "AZURE_AI_API_BASE",
             "FEISHU_STREAM_ENABLED",
         }:
             return True
@@ -4248,8 +4316,35 @@ class SystemConfigService:
         normalized = canonicalize_llm_channel_protocol(provider)
         if normalized == "ollama":
             return True
-        if normalized == "gemini" or normalized == "vertex_ai":
+        if normalized == "gemini":
             return cls._has_any_config_value(effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY"))
+        if normalized in {"vertex_ai", "vertex_ai_beta"}:
+            return cls._has_any_config_value(
+                effective_map,
+                (
+                    "VERTEXAI_API_KEY",
+                    "VERTEXAI_PROJECT",
+                    "GOOGLE_CLOUD_PROJECT",
+                    "GCLOUD_PROJECT",
+                    "GOOGLE_APPLICATION_CREDENTIALS",
+                ),
+            )
+        if normalized in {"azure", "azure_ai"}:
+            from src.llm.native_resolve import allows_azure_default_credential
+
+            keys = (
+                ("AZURE_API_KEYS", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN")
+                if normalized == "azure"
+                else ("AZURE_AI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN")
+            )
+            return cls._has_any_config_value(effective_map, keys) or allows_azure_default_credential(
+                normalized, env=effective_map
+            )
+        if normalized in {"cohere", "cohere_chat"}:
+            return cls._has_any_config_value(
+                effective_map,
+                ("COHERE_API_KEYS", "COHERE_API_KEY", "CO_API_KEY"),
+            )
         if normalized == "anthropic":
             return cls._has_any_config_value(effective_map, ("ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY"))
         if normalized == "deepseek":
@@ -4360,7 +4455,9 @@ class SystemConfigService:
                 base_url,
             ):
                 continue
-            if not api_key and not channel_allows_empty_api_key(resolved_protocol, base_url):
+            if not api_key and not channel_allows_empty_api_key(
+                resolved_protocol, base_url, models=raw_models, env=effective_map
+            ):
                 continue
 
             for raw_model in raw_models:
@@ -4373,15 +4470,15 @@ class SystemConfigService:
     @classmethod
     def _infer_setup_legacy_primary_model(cls, effective_map: Dict[str, str]) -> str:
         if cls._has_any_config_value(effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY")):
-            model = (effective_map.get("GEMINI_MODEL") or "gemini-3.6-flash").strip()
+            model = (effective_map.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
             return model if "/" in model else f"gemini/{model}"
         if cls._has_any_config_value(effective_map, ("ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY")):
-            model = (effective_map.get("ANTHROPIC_MODEL") or "claude-sonnet-4-6").strip()
+            model = (effective_map.get("ANTHROPIC_MODEL") or "claude-sonnet-5-5").strip()
             return model if "/" in model else f"anthropic/{model}"
         if cls._has_any_config_value(effective_map, ("DEEPSEEK_API_KEYS", "DEEPSEEK_API_KEY")):
             return "deepseek/deepseek-flash"
         if cls._has_any_config_value(effective_map, ("OPENAI_API_KEYS", "OPENAI_API_KEY", "AIHUBMIX_KEY")):
-            model = (effective_map.get("OPENAI_MODEL") or "gpt-6.1-sol").strip()
+            model = (effective_map.get("OPENAI_MODEL") or "gpt-6.2-sol").strip()
             openai_base_url = (effective_map.get("OPENAI_BASE_URL") or "").strip() or (
                 "https://aihubmix.com/v1" if (effective_map.get("AIHUBMIX_KEY") or "").strip() else ""
             )
@@ -5352,7 +5449,13 @@ class SystemConfigService:
         # P2: Classify typed NativeConfigError BEFORE message-substring timeout/quota checks.
         native_code = getattr(exc, "error_code", None)
         if exc_name == "nativeconfigerror" or native_code in {
-            "fallback_only_provider",
+            "unsupported_provider_requires_gateway",
+            "unsupported_text_completions",
+            "vertex_auth_dependency_missing",
+            "missing_vertex_project",
+            "unsupported_vertex_model",
+            "untrusted_vertex_origin",
+            "conflicting_api_version",
             "missing_api_base",
             "unknown_provider_without_api_base",
             "unsupported_wire_protocol",
@@ -5362,11 +5465,16 @@ class SystemConfigService:
             "unresolved_endpoint_env",
             "conflicting_api_base",
             "invalid_deployment_param",
+            "unsupported_deployment_param",
         }:
             config_reason = str(native_code or "native_config_error")
             config_details: Dict[str, Any] = {}
-            if config_reason == "fallback_only_provider":
-                config_details["hint_code"] = "cloud_iam_fallback"
+            if config_reason == "unsupported_provider_requires_gateway":
+                config_details["hint_code"] = "gateway_required"
+            elif config_reason in {"vertex_auth_dependency_missing", "azure_auth_dependency_missing"}:
+                config_details["hint_code"] = config_reason
+            elif config_reason == "missing_vertex_project":
+                config_details["hint_code"] = "missing_vertex_project"
             elif config_reason in {
                 "missing_api_base",
                 "unknown_provider_without_api_base",
@@ -5381,8 +5489,11 @@ class SystemConfigService:
                 config_reason,
                 details=config_details,
             )
+        if native_code == "azure_default_credential_failed":
+            return _LLMDiagnostic("auth", False, str(exc), native_code)
         if isinstance(exc, TimeoutError) or "timeout" in exc_name or "timed out" in text:
-            return _LLMDiagnostic("timeout", True, "LLM request timed out", "timeout")
+            reason = native_code if native_code == "azure_default_credential_timeout" else "timeout"
+            return _LLMDiagnostic("timeout", True, "LLM request timed out", reason)
         if any(token in text for token in ("billing", "balance", "insufficient balance")):
             return _LLMDiagnostic(
                 "quota",
@@ -6164,10 +6275,18 @@ class SystemConfigService:
     def _has_legacy_key_for_provider(provider: str, effective_map: Dict[str, str]) -> bool:
         """Return True when legacy env config can still back the provider."""
         normalized_provider = canonicalize_llm_channel_protocol(provider)
-        if normalized_provider in {"gemini", "vertex_ai"}:
+        if normalized_provider == "gemini":
             return bool(
                 (effective_map.get("GEMINI_API_KEYS") or "").strip()
                 or (effective_map.get("GEMINI_API_KEY") or "").strip()
+            )
+        if normalized_provider == "vertex_ai":
+            return bool(
+                (effective_map.get("VERTEXAI_API_KEY") or "").strip()
+                or (effective_map.get("VERTEXAI_PROJECT") or "").strip()
+                or (effective_map.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+                or (effective_map.get("GCLOUD_PROJECT") or "").strip()
+                or (effective_map.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
             )
         if normalized_provider == "anthropic":
             return bool(
@@ -6703,7 +6822,9 @@ class SystemConfigService:
         # Validate parsed key segments so that inputs like "," or " , " are
         # treated as empty (they produce zero usable keys after split+strip).
         _parsed_api_keys = [seg.strip() for seg in api_key_value.split(",") if seg.strip()]
-        if not _parsed_api_keys and not channel_allows_empty_api_key(resolved_protocol, base_url_value):
+        if not _parsed_api_keys and not channel_allows_empty_api_key(
+            resolved_protocol, base_url_value, models=model_values or ()
+        ):
             issues.append(
                 {
                     "key": api_key_key,

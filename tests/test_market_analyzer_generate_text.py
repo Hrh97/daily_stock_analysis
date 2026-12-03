@@ -1555,7 +1555,7 @@ class TestAnalyzerGenerateText:
             return response
 
         with patch("src.analyzer.open_hermes_no_proxy_client", side_effect=fake_no_proxy_client), \
-             patch("src.analyzer.litellm.completion", side_effect=fake_completion):
+             patch("src.analyzer.dispatch_completion", side_effect=fake_completion):
             text, model, _usage = analyzer._call_litellm(
                 "prompt",
                 {"max_tokens": 128, "temperature": 0.0},
@@ -1601,7 +1601,7 @@ class TestAnalyzerGenerateText:
 
         caplog.set_level("WARNING", logger="src.analyzer")
         with patch("src.analyzer.open_hermes_no_proxy_client", side_effect=fake_no_proxy_client), \
-             patch("src.analyzer.litellm.completion", side_effect=RuntimeError("upstream saw saved-secret-token")):
+             patch("src.analyzer.dispatch_completion", side_effect=RuntimeError("upstream saw saved-secret-token")):
             with pytest.raises(_AllModelsFailedError) as exc_info:
                 analyzer._call_litellm("prompt", {"max_tokens": 4})
 
@@ -1862,7 +1862,7 @@ class TestAnalyzerGenerateText:
         assert error.details["field"] == "LITELLM_MODEL"
         assert analyzer.is_available() is False
 
-        with patch("src.analyzer.litellm.completion") as completion:
+        with patch("src.analyzer.dispatch_completion") as completion:
             with pytest.raises(GenerationError):
                 analyzer._call_litellm("prompt", {"max_tokens": 4})
         completion.assert_not_called()
@@ -1898,7 +1898,7 @@ class TestAnalyzerGenerateText:
         assert error.details["field"] == "LITELLM_FALLBACK_MODELS"
         assert analyzer.is_available() is False
 
-        with patch("src.analyzer.litellm.completion") as completion:
+        with patch("src.analyzer.dispatch_completion") as completion:
             with pytest.raises(GenerationError):
                 analyzer._call_litellm("prompt", {"max_tokens": 4})
         completion.assert_not_called()
@@ -1932,7 +1932,7 @@ class TestAnalyzerGenerateText:
         assert error.details["code"] == "explicit_hermes_route_invalid"
         assert error.details["field"] == "LITELLM_MODEL"
 
-        with patch("src.analyzer.litellm.completion") as completion:
+        with patch("src.analyzer.dispatch_completion") as completion:
             with pytest.raises(GenerationError):
                 analyzer._call_litellm("prompt", {"max_tokens": 4})
         completion.assert_not_called()
@@ -1959,7 +1959,7 @@ class TestAnalyzerGenerateText:
         )
 
         with patch("src.analyzer.canonicalize_hermes_model_ref", side_effect=ValueError("bad model")), \
-             patch("src.analyzer.litellm.completion") as completion:
+             patch("src.analyzer.dispatch_completion") as completion:
             error = analyzer.get_generation_backend_config_error()
 
         assert error is not None
@@ -3150,13 +3150,13 @@ class TestAnalyzerGenerateText:
         mock_fill.assert_called_once()
         assert "dashboard.core_conclusion.one_sentence" in mock_fill.call_args[0][1]
 
-        # persist_llm_usage was called with the last model and usage
-        mock_usage.assert_called_once()
-        usage_args = mock_usage.call_args
-        assert usage_args[0][0] == {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
-        assert usage_args[0][1] == "provider/fallback-model"
-        assert usage_args[1]["call_type"] == "analysis"
-        assert usage_args[1]["stock_code"] == "600519"
+        # persist_llm_usage was called once per integrity attempt (initial + 1 retry)
+        assert mock_usage.call_count == 2
+        for usage_args in mock_usage.call_args_list:
+            assert usage_args[0][0] == {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+            assert usage_args[0][1] == "provider/fallback-model"
+            assert usage_args[1]["call_type"] == "analysis"
+            assert usage_args[1]["stock_code"] == "600519"
 
         # Result is success=False (text fallback), but all fields exist
         assert result.success is False
