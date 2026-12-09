@@ -1,18 +1,26 @@
 # -*- coding: utf-8 -*-
-import time
-import hmac
-import hashlib
 import base64
-import urllib.parse
-import requests
+import hashlib
+import hmac
+import json
 import logging
-from typing import Optional
+import time
+import urllib.parse
+from typing import List, Optional
+
+import requests
 
 from src.config import Config
-from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata  # <-- 引入项目内置的切片器
+from src.formatters import (
+    markdown_tables_to_key_value_rows,
+    strip_hidden_markdown_metadata,
+)
 from src.notification_sender.dingtalk_card import build_dingtalk_cards
 
 logger = logging.getLogger(__name__)
+
+DINGTALK_MAX_WIRE_BYTES = 20000
+
 
 class DingtalkSender:
     def __init__(self, config: Config):
@@ -36,6 +44,94 @@ class DingtalkSender:
         sign = urllib.parse.quote_plus(base64.b64encode(hmac_code))
         separator = "&" if "?" in self.webhook_url else "?"
         return f"{self.webhook_url}{separator}timestamp={timestamp}&sign={sign}"
+
+    @staticmethod
+    def _payload_wire_bytes(display_title: str, text: str) -> int:
+        """Measure actual requests.post(json=...) wire bytes (ASCII-escaped JSON)."""
+        payload = {
+            "msgtype": "markdown",
+            "markdown": {
+                "title": display_title,
+                "text": text,
+            },
+        }
+        return len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+
+    @classmethod
+    def _split_with_sample_title(
+        cls,
+        content: str,
+        *,
+        sample_title: str,
+        first_prefix: str,
+        max_bytes: int,
+    ) -> List[str]:
+        """Split content losslessly using ``sample_title`` as worst-case title budget."""
+        chunks: List[str] = []
+        remaining = content
+        is_first = True
+
+        while remaining:
+            prefix = first_prefix if is_first else ""
+            if cls._payload_wire_bytes(sample_title, prefix + remaining) <= max_bytes:
+                chunks.append(remaining)
+                break
+            if cls._payload_wire_bytes(sample_title, prefix + remaining[:1]) > max_bytes:
+                # Extreme edge case: title + prefix alone exceeds budget -> drop prefix
+                prefix = ""
+                if cls._payload_wire_bytes(sample_title, remaining[:1]) > max_bytes:
+                    break
+            low, high = 1, len(remaining)
+            while low < high:
+                mid = (low + high + 1) // 2
+                if cls._payload_wire_bytes(sample_title, prefix + remaining[:mid]) <= max_bytes:
+                    low = mid
+                else:
+                    high = mid - 1
+            split_at = low
+            if split_at < len(remaining):
+                nl = remaining.rfind("\n", max(0, split_at // 2), split_at)
+                if nl > 0:
+                    split_at = nl + 1
+            chunks.append(remaining[:split_at].rstrip())
+            remaining = remaining[split_at:].lstrip("\n")
+            is_first = False
+
+        return [c for c in chunks if c]
+
+    @classmethod
+    def _split_chunks_by_wire_bytes(
+        cls,
+        content: str,
+        safe_title: str,
+        *,
+        max_bytes: int = DINGTALK_MAX_WIRE_BYTES,
+    ) -> List[str]:
+        """Split content losslessly so every serialized JSON request fits ``max_bytes``."""
+        base_title = safe_title or "通知 (Notification)"
+        first_prefix = f"### {safe_title}\n\n" if safe_title else ""
+
+        if cls._payload_wire_bytes(base_title, first_prefix + content) <= max_bytes:
+            return [content]
+
+        # Converge pagination suffix digit width (e.g. "(99/99)" -> "(999/999)") so
+        # multi-digit chunk headers (>=100 chunks) never push any payload past max_bytes.
+        digits = 2
+        while True:
+            sample_count = "9" * digits
+            sample_title = f"{base_title} ({sample_count}/{sample_count})"
+            chunks = cls._split_with_sample_title(
+                content,
+                sample_title=sample_title,
+                first_prefix=first_prefix,
+                max_bytes=max_bytes,
+            )
+            if not chunks:
+                return []
+            needed_digits = len(str(len(chunks)))
+            if needed_digits <= digits:
+                return chunks
+            digits = needed_digits
 
     def _send_action_card(
         self,
@@ -112,8 +208,15 @@ class DingtalkSender:
     ) -> bool:
         # 限制标题长度，防止极端长标题吃掉过多 JSON 字节预算
         safe_title = (title[:100] + "...") if title and len(title) > 100 else title
-        # 预留 1000 bytes 的安全预算，用于 JSON 结构、标题和分页后缀的额外开销
-        chunks = chunk_content_by_max_bytes(content, max_bytes=19000)
+        # 按实际 requests.post(json=...) ASCII 线缆字节严控 <= 20,000 bytes
+        chunks = self._split_chunks_by_wire_bytes(
+            content,
+            safe_title,
+            max_bytes=DINGTALK_MAX_WIRE_BYTES,
+        )
+        if not chunks:
+            logger.error("DingTalk content could not fit within %d wire bytes", DINGTALK_MAX_WIRE_BYTES)
+            return False
         all_success = True
 
         for index, chunk in enumerate(chunks):
@@ -136,6 +239,9 @@ class DingtalkSender:
         if not self.webhook_url:
             return False
         sanitized_content = strip_hidden_markdown_metadata(content).strip()
+        if not sanitized_content:
+            return False
+        formatted_content = markdown_tables_to_key_value_rows(sanitized_content, bullet="•")
 
         # 1. 签名逻辑 (Security Signature)
         url = self._build_signed_url()
@@ -172,5 +278,5 @@ class DingtalkSender:
                         time.sleep(0.5)
                 return all_success
 
-        # 3. 非股票报告或未启用卡片时，按原 Markdown 分段发送
-        return self._send_markdown_report(url, sanitized_content, title, timeout_seconds)
+        # 3. 非股票报告或未启用卡片时，按线缆字节分段发送 Markdown
+        return self._send_markdown_report(url, formatted_content, title, timeout_seconds)
