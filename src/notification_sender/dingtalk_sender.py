@@ -16,6 +16,7 @@ from src.formatters import (
     strip_hidden_markdown_metadata,
 )
 from src.notification_sender.dingtalk_card import build_dingtalk_cards
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 logger = logging.getLogger(__name__)
 
@@ -161,10 +162,16 @@ class DingtalkSender:
             if result.get("errcode") == 0:
                 logger.info("DingTalk card sent successfully")
                 return True
-            logger.error(f"DingTalk card send failed (DingTalk API error): {result}")
+            logger.error(
+                "DingTalk card send failed (DingTalk API error): %s",
+                sanitize_webhook_log_text(url, result, response=response, max_len=300),
+            )
             return False
         except Exception as e:
-            logger.error(f"Failed to send DingTalk actionCard: {e}")
+            logger.error(
+                "Failed to send DingTalk actionCard: %s",
+                sanitize_webhook_log_text(url, e, exc=e, max_len=300),
+            )
             return False
 
     def _send_markdown_text(
@@ -193,10 +200,16 @@ class DingtalkSender:
             if result.get("errcode") == 0:
                 logger.info("DingTalk markdown message sent successfully")
                 return True
-            logger.error(f"DingTalk markdown send failed (DingTalk API error): {result}")
+            logger.error(
+                "DingTalk markdown send failed (DingTalk API error): %s",
+                sanitize_webhook_log_text(url, result, response=response, max_len=300),
+            )
             return False
         except Exception as e:
-            logger.error(f"Failed to send DingTalk markdown message: {e}")
+            logger.error(
+                "Failed to send DingTalk markdown message: %s",
+                sanitize_webhook_log_text(url, e, exc=e, max_len=300),
+            )
             return False
 
     def _send_markdown_report(
